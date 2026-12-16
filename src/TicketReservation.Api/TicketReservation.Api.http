@@ -1,0 +1,16 @@
+@host = http://localhost:5287
+
+### All events
+GET {{host}}/events
+Accept: application/json
+
+### One event with its seats
+GET {{host}}/events/1
+Accept: application/json
+
+### Non-existent event -> 404
+GET {{host}}/events/999
+Accept: application/json
+
+### OpenAPI document
+GET {{host}}/openapi/v1.json
