@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Hybrid;
+using StackExchange.Redis;
 using TicketReservation.Api.Data;
 using TicketReservation.Api.Endpoints;
 
@@ -8,17 +9,33 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 
-builder.Services.AddDbContext<AppDbContext>(options => options
+// Registers IDbContextFactory (used inside cache callbacks) and also AppDbContext as a scoped service.
+builder.Services.AddDbContextFactory<AppDbContext>(options => options
     .UseNpgsql(builder.Configuration.GetConnectionString("Postgres"))
     .UseSeeding(DbSeeder.Seed)
     .UseAsyncSeeding(DbSeeder.SeedAsync));
 
 // Redis as the L2 (distributed) cache. HybridCache picks it up automatically.
-builder.Services.AddStackExchangeRedisCache(o =>
+// It is optional: without a connection string only the in-process cache is used.
+var useRedis = !string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("Redis"));
+if (useRedis)
 {
-    o.Configuration = builder.Configuration.GetConnectionString("Redis");
-    o.InstanceName = "tickets:"; // key prefix in Redis
-});
+    builder.Services.AddStackExchangeRedisCache(o =>
+    {
+        // Read the connection string here, not earlier: test hosts override configuration in builder.Build().
+        var redis = ConfigurationOptions.Parse(builder.Configuration.GetConnectionString("Redis")!);
+
+        // If Redis is down, fail fast so that requests fall back to Postgres instead of waiting.
+        redis.AbortOnConnectFail = false;             // keep reconnecting in the background
+        redis.BacklogPolicy = BacklogPolicy.FailFast; // do not queue commands while disconnected
+        redis.ConnectTimeout = 1000;                  // milliseconds
+        redis.AsyncTimeout = 500;
+        redis.SyncTimeout = 500;
+
+        o.ConfigurationOptions = redis;
+        o.InstanceName = "tickets:"; // key prefix in Redis
+    });
+}
 
 builder.Services.AddHybridCache(o =>
 {
@@ -30,6 +47,9 @@ builder.Services.AddHybridCache(o =>
 });
 
 var app = builder.Build();
+
+if (!useRedis)
+    app.Logger.LogWarning("Connection string 'Redis' is missing; using only the in-process cache.");
 
 if (app.Environment.IsDevelopment())
 {

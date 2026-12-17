@@ -20,8 +20,8 @@ A learning project: an ASP.NET Core minimal API for browsing events and their se
 ### Run
 
 ```bash
-# Start PostgreSQL and Redis
-docker compose up -d
+# Start PostgreSQL and Redis and wait until they are ready
+docker compose up -d --wait
 
 # Run the API
 dotnet run --project src/TicketReservation.Api
@@ -35,9 +35,12 @@ The connection strings in `appsettings.Development.json` and the credentials in 
 
 ### Reset local data
 
+Stop the API first. Migrations and seeding run only when it starts, so it has to be started again on the empty database.
+
 ```bash
 docker compose down -v   # removes the Postgres volume (Redis data is not persisted)
-docker compose up -d
+docker compose up -d --wait
+dotnet run --project src/TicketReservation.Api
 ```
 
 ## API
@@ -57,9 +60,11 @@ Both `/events` endpoints read through `HybridCache`:
 - **L1**: in-process memory, 30 seconds.
 - **L2**: Redis, 5 minutes. Keys are prefixed with `tickets:`, for example `tickets:events:list` and `tickets:events:1`.
 
-A `404` for a missing event is cached too.
+Missing events (`404`) are not cached, so requests for random ids cannot fill Redis.
 
-Entries are tagged (`events`, `event:{id}`) so they can be invalidated with `RemoveByTagAsync` once events can change.
+If Redis is unavailable, requests fall back to PostgreSQL. If the `Redis` connection string is missing, only the in-process cache is used.
+
+All entries are tagged `events`, so they can be invalidated with `RemoveByTagAsync` once events can change. To invalidate a single event by key, remove both `events:{id}` and `events:list` with `RemoveAsync`, because the list contains its data too.
 
 Each cache miss is logged as `Cache miss: {Key}`.
 

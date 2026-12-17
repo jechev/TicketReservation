@@ -21,7 +21,7 @@ public static class EventEndpoints
     }
 
     private static async Task<Ok<List<EventSummaryDto>>> GetEvents(
-        AppDbContext db, HybridCache cache, ILoggerFactory loggerFactory, CancellationToken ct)
+        IDbContextFactory<AppDbContext> dbFactory, HybridCache cache, ILoggerFactory loggerFactory, CancellationToken ct)
     {
         const string key = "events:list";
 
@@ -31,6 +31,10 @@ public static class EventEndpoints
             {
                 // Runs only on a cache miss (the entry is in neither L1 nor Redis).
                 loggerFactory.CreateLogger(LoggerCategory).LogInformation("Cache miss: {Key}", key);
+
+                // Concurrent requests share one run of this callback, and it can outlive the request
+                // that started it. So it creates its own DbContext instead of using a request-scoped one.
+                await using var db = await dbFactory.CreateDbContextAsync(token);
 
                 return await db.Events
                     .AsNoTracking()
@@ -45,33 +49,46 @@ public static class EventEndpoints
     }
 
     private static async Task<Results<Ok<EventDetailsDto>, NotFound>> GetEvent(
-        int id, AppDbContext db, HybridCache cache, ILoggerFactory loggerFactory, CancellationToken ct)
+        int id, IDbContextFactory<AppDbContext> dbFactory, HybridCache cache, ILoggerFactory loggerFactory, CancellationToken ct)
     {
         var key = $"events:{id}";
 
-        // null (a non-existent event) is cached too, i.e. short-lived negative caching.
-        // This is safe while there is no endpoint for creating events. Once there is,
-        // we will invalidate with RemoveByTagAsync("events").
-        var ev = await cache.GetOrCreateAsync<EventDetailsDto?>(
-            key,
-            async token =>
-            {
-                loggerFactory.CreateLogger(LoggerCategory).LogInformation("Cache miss: {Key}", key);
+        try
+        {
+            var ev = await cache.GetOrCreateAsync<EventDetailsDto?>(
+                key,
+                async token =>
+                {
+                    loggerFactory.CreateLogger(LoggerCategory).LogInformation("Cache miss: {Key}", key);
 
-                return await db.Events
-                    .AsNoTracking()
-                    .Where(e => e.Id == id)
-                    .Select(e => new EventDetailsDto(
-                        e.Id, e.Name, e.Venue, e.StartsAt,
-                        e.Seats
-                            .OrderBy(s => s.Row).ThenBy(s => s.Number)
-                            .Select(s => new SeatDto(s.Id, s.Row, s.Number, s.Price))
-                            .ToList()))
-                    .FirstOrDefaultAsync(token);
-            },
-            tags: ["events", $"event:{id}"],
-            cancellationToken: ct);
+                    await using var db = await dbFactory.CreateDbContextAsync(token);
 
-        return ev is null ? TypedResults.NotFound() : TypedResults.Ok(ev);
+                    var found = await db.Events
+                        .AsNoTracking()
+                        .Where(e => e.Id == id)
+                        .Select(e => new EventDetailsDto(
+                            e.Id, e.Name, e.Venue, e.StartsAt,
+                            e.Seats
+                                .OrderBy(s => s.Row).ThenBy(s => s.Number)
+                                .Select(s => new SeatDto(s.Id, s.Row, s.Number, s.Price))
+                                .ToList()))
+                        .FirstOrDefaultAsync(token);
+
+                    // HybridCache stores whatever is returned, even null, but not exceptions. Throwing keeps
+                    // missing events out of the cache, so requests for random ids cannot fill Redis.
+                    return found ?? throw new EventNotFoundException();
+                },
+                tags: ["events"],
+                cancellationToken: ct);
+
+            // Redis may still hold a null written by an earlier version.
+            return ev is null ? TypedResults.NotFound() : TypedResults.Ok(ev);
+        }
+        catch (EventNotFoundException)
+        {
+            return TypedResults.NotFound();
+        }
     }
+
+    private sealed class EventNotFoundException : Exception;
 }
